@@ -2,6 +2,7 @@
 
 use Civi\Test\Api3TestTrait;
 use Civi\Test\CiviEnvBuilder;
+use Civi\Test\FormTrait;
 use Civi\Test\HeadlessInterface;
 use Civi\Test\HookInterface;
 use Civi\Test\TransactionalInterface;
@@ -24,6 +25,7 @@ use PHPUnit\Framework\TestCase;
 class ContactEditorTest extends TestCase implements HeadlessInterface, HookInterface, TransactionalInterface {
 
   use Api3TestTrait;
+  use FormTrait;
 
   public function setUpHeadless(): CiviEnvBuilder {
     // Civi\Test has many helpers, like install(), uninstall(), sql(), and sqlFile().
@@ -120,6 +122,18 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
       'id' => $contact['id'],
       'check_permissions' => 1,
     ], 'You do have not permission to change the contact type');
+  }
+
+  /**
+   * Test that the form changes the type and returns to the contact.
+   */
+  public function testFormReturnsToTheContact() {
+    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
+    $this->mockLoggedInUser();
+
+    $form = $this->getTestForm('CRM_Contacteditor_Form_ContactTypeChange', ['contact_type' => 'Individual'], ['contact_id' => $contact['id']])->processForm();
+    $this->assertEquals('Individual', $this->callAPISuccessGetValue('Contact', ['id' => $contact['id'], 'return' => 'contact_type']));
+    $this->assertEquals(CRM_Utils_System::url('civicrm/contact/view', ['reset' => 1, 'cid' => $contact['id']]), $form->getValueSetOnForm('civicrmDestination'));
   }
 
   /**

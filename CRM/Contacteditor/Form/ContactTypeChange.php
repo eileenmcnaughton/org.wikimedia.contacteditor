@@ -33,6 +33,7 @@ class CRM_Contacteditor_Form_ContactTypeChange extends CRM_Core_Form {
   public function preProcess() {
     $this->setAction(CRM_Core_Action::UPDATE);
     $this->contactID = CRM_Utils_Request::retrieveValue('contact_id', 'Positive', $this->get('contactID'));
+    $this->controller->setDestination(CRM_Utils_System::url('civicrm/contact/view', ['reset' => 1, 'cid' => $this->contactID]));
     $this->set('contactID', $this->contactID);
     $this->contact = civicrm_api3('Contact', 'getsingle', ['id' => $this->contactID, 'return' => ['contact_type', 'display_name']]);
     $this->assign('introText', E::ts('Change contact type for %1', [$this->contact['display_name']]));
