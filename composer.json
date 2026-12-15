@@ -1,0 +1,5 @@
+{
+  "name": "civicrm/contacteditor",
+  "description": "Allows contacts to have their contact types changed.",
+  "type": "civicrm-ext"
+}
