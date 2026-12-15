@@ -82,12 +82,13 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
   /**
    * Test that greetings passed with the change are kept.
    */
-  public function testPassedGreetingIsKept() {
-    $greeting = $this->callAPISuccessGetValue('OptionValue', ['option_group_id' => 'email_greeting', 'is_default' => 0, 'filter' => 1, 'options' => ['limit' => 1], 'return' => 'value']);
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
-    $this->changeType($contact['id'], ['contact_type' => 'Individual', 'email_greeting_id' => $greeting]);
+  public function testPassedGreetingIsKept(): void {
+    $greeting = $this->getGreetingValue('email_greeting', [['is_default', '=', FALSE], ['filter', '=', 1]]);
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
+    $this->mockLoggedInUser();
+    $this->changeContactType($contactID, ['contact_type' => 'Individual', 'email_greeting_id' => $greeting]);
 
-    $this->assertEquals($greeting, $this->callAPISuccessGetValue('Contact', ['id' => $contact['id'], 'return' => 'email_greeting_id']));
+    $this->assertEquals($greeting, $this->getContact($contactID, ['email_greeting_id'])['email_greeting_id']);
   }
 
   /**
@@ -95,13 +96,13 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
    *
    * @dataProvider withIdProvider
    */
-  public function testPassedCustomGreetingIsKept(bool $withId) {
-    $customized = $this->callAPISuccessGetValue('OptionValue', ['option_group_id' => 'addressee', 'name' => 'Customized', 'return' => 'value']);
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
-    $this->changeType($contact['id'], ['contact_type' => 'Individual', 'addressee_custom' => 'Dr. Jane Example'] + ($withId ? ['addressee_id' => $customized] : []));
+  public function testPassedCustomGreetingIsKept(bool $withId): void {
+    $customized = $this->getGreetingValue('addressee', [['name', '=', 'Customized']]);
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
+    $this->mockLoggedInUser();
+    $this->changeContactType($contactID, ['contact_type' => 'Individual', 'addressee_custom' => 'Dr. Jane Example'] + ($withId ? ['addressee_id' => $customized] : []));
 
-    // APIv3 Contact.get does not return addressee_custom.
-    $contact = \Civi\Api4\Contact::get(FALSE)->addSelect('addressee_id', 'addressee_custom')->addWhere('id', '=', $contact['id'])->execute()->single();
+    $contact = $this->getContact($contactID, ['addressee_id', 'addressee_custom']);
     $this->assertEquals($customized, $contact['addressee_id']);
     $this->assertEquals('Dr. Jane Example', $contact['addressee_custom']);
   }
@@ -111,19 +112,37 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
    *
    * @dataProvider withIdProvider
    */
-  public function testDroppedCustomGreetingIsRecorded(bool $withId) {
-    $customized = $this->callAPISuccessGetValue('OptionValue', ['option_group_id' => 'addressee', 'name' => 'Customized', 'return' => 'value']);
-    $default = $this->callAPISuccessGetValue('OptionValue', ['option_group_id' => 'addressee', 'is_default' => 1, 'filter' => 1, 'return' => 'value']);
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd', 'addressee_id' => $customized, 'addressee_custom' => 'The Acme team']);
-    $this->changeType($contact['id'], ['contact_type' => 'Individual'] + ($withId ? ['addressee_id' => $default] : []));
+  public function testDroppedCustomGreetingIsRecorded(bool $withId): void {
+    $customized = $this->getGreetingValue('addressee', [['name', '=', 'Customized']]);
+    $default = $this->getGreetingValue('addressee', [['is_default', '=', TRUE], ['filter', '=', 1]]);
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd', 'addressee_id' => $customized, 'addressee_custom' => 'The Acme team']);
+    $this->mockLoggedInUser();
+    $this->changeContactType($contactID, ['contact_type' => 'Individual'] + ($withId ? ['addressee_id' => $default] : []));
 
-    $details = $this->callAPISuccessGetValue('Activity', ['target_contact_id' => $contact['id'], 'activity_type_id' => 'contact_type_changed', 'return' => 'details']);
+    $details = Activity::get(FALSE)
+      ->addSelect('details')
+      ->addWhere('target_contact_id', 'CONTAINS', $contactID)
+      ->addWhere('activity_type_id:name', '=', 'contact_type_changed')
+      ->execute()
+      ->single()['details'];
     $this->assertStringContainsString('addressee_custom -> The Acme team', $details);
-    $this->assertNull(\Civi\Api4\Contact::get(FALSE)->addSelect('addressee_custom')->addWhere('id', '=', $contact['id'])->execute()->single()['addressee_custom']);
+    $this->assertNull($this->getContact($contactID, ['addressee_custom'])['addressee_custom']);
   }
 
-  public function withIdProvider(): array {
+  public static function withIdProvider(): array {
     return ['without id' => [FALSE], 'with id' => [TRUE]];
+  }
+
+  /**
+   * Get the value of the first greeting option matching the conditions.
+   */
+  protected function getGreetingValue(string $optionGroup, array $where): string {
+    return OptionValue::get(FALSE)
+      ->addSelect('value')
+      ->setWhere(array_merge([['option_group_id:name', '=', $optionGroup]], $where))
+      ->setLimit(1)
+      ->execute()
+      ->single()['value'];
   }
 
   /**
