@@ -439,6 +439,18 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
   }
 
   /**
+   * Test that the form changes the type and returns to the contact.
+   */
+  public function testFormReturnsToTheContact(): void {
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
+    $this->mockLoggedInUser();
+
+    $form = $this->getTestForm('CRM_Contacteditor_Form_ContactTypeChange', ['contact_type' => 'Individual'], ['contact_id' => $contactID])->processForm();
+    $this->assertEquals('Individual', $this->getContact($contactID, ['contact_type'])['contact_type']);
+    $this->assertEquals(CRM_Utils_System::url('civicrm/contact/view', ['reset' => 1, 'cid' => $contactID]), $form->getValueSetOnForm('civicrmDestination'));
+  }
+
+  /**
    * Change the contact type.
    *
    * This stays on APIv3 Contact.create as that is the call the extension
