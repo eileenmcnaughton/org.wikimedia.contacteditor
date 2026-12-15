@@ -1,6 +1,7 @@
 <?php
 
 use Civi\Api4\Activity;
+use Civi\Api4\ActivityContact;
 use Civi\Api4\Contact;
 use Civi\Api4\ContactType;
 use Civi\Api4\CustomField;
@@ -9,6 +10,7 @@ use Civi\Api4\OptionValue;
 use Civi\Api4\Relationship;
 use Civi\Api4\RelationshipType;
 use Civi\Test\CiviEnvBuilder;
+use Civi\Test\FormTrait;
 use Civi\Test\HeadlessInterface;
 use Civi\Test\HookInterface;
 use Civi\Test\TransactionalInterface;
@@ -24,6 +26,8 @@ use PHPUnit\Framework\TestCase;
  */
 class ContactEditorTest extends TestCase implements HeadlessInterface, HookInterface, TransactionalInterface {
 
+  use FormTrait;
+
   public function setUpHeadless(): CiviEnvBuilder {
     return \Civi\Test::headless()
       ->installMe(__DIR__)
@@ -34,6 +38,7 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
   public function setUp(): void {
     parent::setUp();
     unset(\Civi::$statics['CRM_Contacteditor_ChangeContactType']);
+    CRM_Core_Config::singleton()->userPermissionClass->permissions = NULL;
   }
 
   /**
@@ -351,6 +356,98 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
 
     $this->changeContactType($individualID, ['contact_type' => 'Organization']);
     $this->assertEquals('Organization', $this->getContact($individualID, ['contact_type'])['contact_type']);
+  }
+
+  /**
+   * Test that an employer id left without its relationship is cleared with the other individual fields.
+   */
+  public function testStaleEmployerIsCleared(): void {
+    $employerID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Old employer']);
+    $personID = $this->createContact(['contact_type' => 'Individual', 'first_name' => 'Ex', 'last_name' => 'Employee']);
+    // Set directly, so there is no employer relationship to block the change.
+    CRM_Core_DAO::setFieldValue('CRM_Contact_DAO_Contact', $personID, 'employer_id', $employerID);
+    $this->mockLoggedInUser();
+    $this->changeContactType($personID, ['contact_type' => 'Organization']);
+
+    $this->assertNull(CRM_Core_DAO::getFieldValue('CRM_Contact_DAO_Contact', $personID, 'employer_id'));
+  }
+
+  /**
+   * Test that a change without a logged in user is recorded as by the domain contact.
+   */
+  public function testChangeWithoutLoggedInUser(): void {
+    CRM_Core_Session::singleton()->set('userID', NULL);
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
+    $this->changeContactType($contactID, ['contact_type' => 'Individual']);
+
+    $source = ActivityContact::get(FALSE)
+      ->addSelect('contact_id')
+      ->addWhere('activity_id.activity_type_id:name', '=', 'contact_type_changed')
+      ->addWhere('activity_id.target_contact_id', 'CONTAINS', $contactID)
+      ->addWhere('record_type_id:name', '=', 'Activity Source')
+      ->execute()
+      ->single();
+    $this->assertEquals(CRM_Core_BAO_Domain::getDomain()->contact_id, $source['contact_id']);
+  }
+
+  /**
+   * Test that running hook_civicrm_config again does not add a second listener.
+   */
+  public function testListenerIsRegisteredOnce(): void {
+    $listener = ['CRM_Contacteditor_ChangeContactType', 'validate'];
+    $config = CRM_Core_Config::singleton();
+    contacteditor_civicrm_config($config);
+    contacteditor_civicrm_config($config);
+    $this->assertCount(1, array_keys(Civi::dispatcher()->getListeners('civi.api.prepare'), $listener, TRUE));
+
+    // A dispatcher without the listener, as after a re-init, gets it again.
+    Civi::dispatcher()->removeListener('civi.api.prepare', $listener);
+    contacteditor_civicrm_config($config);
+    $this->assertCount(1, array_keys(Civi::dispatcher()->getListeners('civi.api.prepare'), $listener, TRUE));
+  }
+
+  /**
+   * Test that the form names the contact, escaped, and changes the type.
+   */
+  public function testFormChangesType(): void {
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => '<b>Acme</b>']);
+    $this->mockLoggedInUser();
+    CRM_Core_Config::singleton()->userPermissionClass->permissions = ['access CiviCRM', 'Change CiviCRM contact type', 'view all contacts', 'edit all contacts', 'add contacts'];
+
+    $form = $this->getTestForm('CRM_Contacteditor_Form_ContactTypeChange', ['contact_type' => 'Individual'], ['contact_id' => $contactID])->processForm();
+    $this->assertEquals('Change contact type for &lt;b&gt;Acme&lt;/b&gt;', $form->getTemplateVariable('introText'));
+    $this->assertEquals('Individual', $this->getContact($contactID, ['contact_type'])['contact_type']);
+  }
+
+  /**
+   * Test that the form refuses contacts the user may not edit.
+   */
+  public function testFormRespectsContactPermissions(): void {
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
+    $this->mockLoggedInUser();
+    CRM_Core_Config::singleton()->userPermissionClass->permissions = ['access CiviCRM', 'Change CiviCRM contact type'];
+    CRM_Core_Session::singleton()->getStatus(TRUE);
+
+    try {
+      $this->getTestForm('CRM_Contacteditor_Form_ContactTypeChange', ['contact_type' => 'Individual'], ['contact_id' => $contactID])->processForm();
+      $this->fail('The form should redirect a user without edit permission.');
+    }
+    catch (CRM_Core_Exception_PrematureExitException $e) {
+      $this->assertStringContainsString('You do not have permission to edit this contact.', CRM_Core_Session::singleton()->getStatus(TRUE)[0]['text'] ?? '');
+    }
+    $this->assertEquals('Organization', $this->getContact($contactID, ['contact_type'])['contact_type']);
+  }
+
+  /**
+   * Test that the form changes the type and returns to the contact.
+   */
+  public function testFormReturnsToTheContact(): void {
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
+    $this->mockLoggedInUser();
+
+    $form = $this->getTestForm('CRM_Contacteditor_Form_ContactTypeChange', ['contact_type' => 'Individual'], ['contact_id' => $contactID])->processForm();
+    $this->assertEquals('Individual', $this->getContact($contactID, ['contact_type'])['contact_type']);
+    $this->assertEquals(CRM_Utils_System::url('civicrm/contact/view', ['reset' => 1, 'cid' => $contactID]), $form->getValueSetOnForm('civicrmDestination'));
   }
 
   /**
