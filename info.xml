@@ -14,8 +14,8 @@
     <url desc="Support">https://github.com/eileenmcnaughton/org.wikimedia.contacteditor</url>
     <url desc="Licensing">http://www.gnu.org/licenses/agpl-3.0.html</url>
   </urls>
-  <releaseDate>2026-06-09</releaseDate>
-  <version>2.8</version>
+  <releaseDate>2026-012-16</releaseDate>
+  <version>2.9</version>
   <develStage>stable</develStage>
   <compatibility>
     <ver>6.10</ver>
