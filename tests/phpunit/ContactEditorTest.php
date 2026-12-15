@@ -1,6 +1,13 @@
 <?php
 
-use Civi\Test\Api3TestTrait;
+use Civi\Api4\Activity;
+use Civi\Api4\Contact;
+use Civi\Api4\ContactType;
+use Civi\Api4\CustomField;
+use Civi\Api4\CustomGroup;
+use Civi\Api4\OptionValue;
+use Civi\Api4\Relationship;
+use Civi\Api4\RelationshipType;
 use Civi\Test\CiviEnvBuilder;
 use Civi\Test\HeadlessInterface;
 use Civi\Test\HookInterface;
@@ -8,26 +15,16 @@ use Civi\Test\TransactionalInterface;
 use PHPUnit\Framework\TestCase;
 
 /**
- * FIXME - Add test description.
+ * Tests for changing the contact type.
  *
- * Tips:
- *  - With HookInterface, you may implement CiviCRM hooks directly in the test class.
- *    Simply create corresponding functions (e.g. "hook_civicrm_post(...)" or similar).
- *  - With TransactionalInterface, any data changes made by setUp() or test****() functions will
- *    rollback automatically -- as long as you don't manipulate schema or truncate tables.
- *    If this test needs to manipulate schema or truncate tables, then either:
- *       a. Do all that using setupHeadless() and Civi\Test.
- *       b. Disable TransactionalInterface, and handle all setup/teardown yourself.
+ * Fixtures and assertions use APIv4. The contact type change itself goes
+ * through APIv3 Contact.create, as that is the call the extension intercepts.
  *
  * @group headless
  */
 class ContactEditorTest extends TestCase implements HeadlessInterface, HookInterface, TransactionalInterface {
 
-  use Api3TestTrait;
-
   public function setUpHeadless(): CiviEnvBuilder {
-    // Civi\Test has many helpers, like install(), uninstall(), sql(), and sqlFile().
-    // See: https://github.com/civicrm/org.civicrm.testapalooza/blob/master/civi-test.md
     return \Civi\Test::headless()
       ->installMe(__DIR__)
       ->callback([__CLASS__, 'createCustomGroups'], 'contacteditor-custom-groups')
@@ -40,19 +37,21 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
   }
 
   /**
-   * Example: Test that a version is returned.
+   * Test that a valid contact type change keeps the name and records an activity.
    */
-  public function testValidContactChange() {
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Individual', 'first_name' => 'Really an Org', 'email' => 'arealliveperson@example.com']);
+  public function testValidContactChange(): void {
+    $contactID = $this->createContact(['contact_type' => 'Individual', 'first_name' => 'Really an Org', 'email_primary.email' => 'arealliveperson@example.com']);
     $this->mockLoggedInUser();
-
     CRM_Core_Config::singleton()->userPermissionClass->permissions = ['Change CiviCRM contact type', 'access CiviCRM', 'edit all contacts'];
 
-    $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'id' => $contact['id']]);
+    $this->changeContactType($contactID, ['contact_type' => 'Organization']);
 
-    $contact = $this->callAPISuccessGetSingle('Contact', ['id' => $contact['id'], 'return' => 'addressee']);
-    $this->assertEquals('Really an Org', $contact['addressee_display']);
-    $activity = $this->callAPISuccessGetSingle('Activity', ['target_contact_id' => $contact['id']]);
+    $this->assertEquals('Really an Org', $this->getContact($contactID, ['addressee_display'])['addressee_display']);
+    $activity = Activity::get(FALSE)
+      ->addSelect('details', 'subject')
+      ->addWhere('target_contact_id', 'CONTAINS', $contactID)
+      ->execute()
+      ->single();
     $this->assertEquals('Data lost by the change : first_name -> Really an Org', $activity['details']);
     $this->assertEquals('Contact type changed from Individual to Organization', $activity['subject']);
   }
@@ -60,21 +59,22 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
   /**
    * Test that an organization changed to an individual gets the individual default greetings.
    */
-  public function testChangeToIndividualSetsDefaultGreetings() {
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Really a person']);
+  public function testChangeToIndividualSetsDefaultGreetings(): void {
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Really a person']);
     $this->mockLoggedInUser();
     CRM_Core_Config::singleton()->userPermissionClass->permissions = ['Change CiviCRM contact type', 'access CiviCRM', 'edit all contacts'];
 
-    $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Individual', 'id' => $contact['id'], 'first_name' => 'Really', 'last_name' => 'Person']);
+    $this->changeContactType($contactID, ['contact_type' => 'Individual', 'first_name' => 'Really', 'last_name' => 'Person']);
 
-    $contact = $this->callAPISuccessGetSingle('Contact', ['id' => $contact['id'], 'return' => ['email_greeting_id', 'postal_greeting_id', 'addressee_id']]);
+    $contact = $this->getContact($contactID, ['email_greeting_id', 'postal_greeting_id', 'addressee_id']);
     foreach (['email_greeting', 'postal_greeting', 'addressee'] as $greeting) {
-      $default = $this->callAPISuccessGetValue('OptionValue', [
-        'option_group_id' => $greeting,
-        'is_default' => 1,
-        'filter' => 1,
-        'return' => 'value',
-      ]);
+      $default = OptionValue::get(FALSE)
+        ->addSelect('value')
+        ->addWhere('option_group_id:name', '=', $greeting)
+        ->addWhere('is_default', '=', TRUE)
+        ->addWhere('filter', '=', 1)
+        ->execute()
+        ->single()['value'];
       $this->assertEquals($default, $contact[$greeting . '_id'], $greeting);
     }
   }
@@ -82,51 +82,50 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
   /**
    * Test that the all-contacts to all contacts relationship type does not block change.
    */
-  public function testValidContactChangeWithChangeableRelationship() {
-    $contacta = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Individual', 'first_name' => 'Really an Org', 'email' => 'arealliveperson@example.com']);
-    $contactb = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Just an Org', 'email' => 'anorg@example.com']);
+  public function testValidContactChangeWithChangeableRelationship(): void {
+    $contactAID = $this->createContact(['contact_type' => 'Individual', 'first_name' => 'Really an Org', 'email_primary.email' => 'arealliveperson@example.com']);
+    $contactBID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Just an Org', 'email_primary.email' => 'anorg@example.com']);
     $this->mockLoggedInUser();
 
-    $params = [
-      'name_a_b' => 'contact of',
-      'name_b_a' => 'contact to',
-    ];
-    // This should be removed by transaction rollback but we can try to reduce the pain.
-    $exists = $this->callAPISuccess('RelationshipType', 'get', $params);
-    if (!empty($exists['id'])) {
-      $params['id'] = $exists['id'];
-    }
-
-    $this->callAPISuccess('RelationshipType', 'create', array_merge($params, [
-      'contact_type_a' => 'null',
-      'contact_type_b' => 'null',
-      'api.relationship.create' => ['contact_id_a' => $contacta['id'], 'contact_id_b' => $contactb['id']],
-    ]));
+    $relationshipTypeID = RelationshipType::save(FALSE)
+      ->addRecord([
+        'name_a_b' => 'contact of',
+        'name_b_a' => 'contact to',
+        'contact_type_a' => NULL,
+        'contact_type_b' => NULL,
+      ])
+      ->setMatch(['name_a_b', 'name_b_a'])
+      ->execute()
+      ->first()['id'];
+    Relationship::create(FALSE)
+      ->setValues(['contact_id_a' => $contactAID, 'contact_id_b' => $contactBID, 'relationship_type_id' => $relationshipTypeID])
+      ->execute();
     // Clear cache.
     unset(\Civi::$statics['CRM_Contacteditor_ChangeContactType']);
 
-    $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'id' => $contacta['id']]);
+    $this->changeContactType($contactAID, ['contact_type' => 'Organization']);
+    $this->assertEquals('Organization', $this->getContact($contactAID, ['contact_type'])['contact_type']);
   }
 
   /**
-   * Example: Test that a version is returned.
+   * Test that a user without the change permission cannot change the type.
    */
-  public function testNoPermissionForContactChange() {
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Individual', 'first_name' => 'Really an Org', 'email' => 'arealliveperson@example.com']);
+  public function testNoPermissionForContactChange(): void {
+    $contactID = $this->createContact(['contact_type' => 'Individual', 'first_name' => 'Really an Org', 'email_primary.email' => 'arealliveperson@example.com']);
+    $this->mockLoggedInUser();
+    // Enough to pass the API authorization, which runs before the extension's check.
+    CRM_Core_Config::singleton()->userPermissionClass->permissions = ['access CiviCRM', 'add contacts', 'edit all contacts'];
 
-    CRM_Core_Config::singleton()->userPermissionClass->permissions = [];
-    $this->callAPIFailure('Contact', 'create', [
-      'contact_type' => 'Organization',
-      'id' => $contact['id'],
-      'check_permissions' => 1,
-    ], 'You do have not permission to change the contact type');
+    $this->expectException(CRM_Core_Exception::class);
+    $this->expectExceptionMessage('You do have not permission to change the contact type');
+    $this->changeContactType($contactID, ['contact_type' => 'Organization', 'check_permissions' => 1]);
   }
 
   /**
    * Test that fields of the old type are cleared and all name parts move to the new name.
    */
-  public function testFieldsOfTheOldTypeAreCleared() {
-    $contact = $this->callAPISuccess('Contact', 'create', [
+  public function testFieldsOfTheOldTypeAreCleared(): void {
+    $contactID = $this->createContact([
       'contact_type' => 'Individual',
       'first_name' => 'Ada',
       'middle_name' => 'Maria',
@@ -136,52 +135,56 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
       'gender_id' => 1,
       'formal_title' => 'Dr.',
     ]);
-    $this->changeType($contact['id'], ['contact_type' => 'Organization']);
+    $this->mockLoggedInUser();
+    $this->changeContactType($contactID, ['contact_type' => 'Organization']);
 
-    $contact = $this->callAPISuccessGetSingle('Contact', ['id' => $contact['id'], 'return' => ['organization_name', 'first_name', 'middle_name', 'last_name', 'nick_name', 'job_title', 'gender_id', 'formal_title']]);
+    $contact = $this->getContact($contactID, ['organization_name', 'first_name', 'middle_name', 'last_name', 'nick_name', 'job_title', 'gender_id', 'formal_title']);
     $this->assertEquals('Ada Maria Example', $contact['organization_name']);
     $this->assertEquals('Addy', $contact['nick_name']);
     foreach (['first_name', 'middle_name', 'last_name', 'job_title', 'gender_id', 'formal_title'] as $field) {
-      $this->assertEquals('', $contact[$field], $field);
+      $this->assertEmpty($contact[$field], $field);
     }
   }
 
   /**
    * Test that a name passed for the new type is not mixed with the old name.
    */
-  public function testPassedNameTakesPreference() {
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd', 'legal_name' => 'Acme Limited']);
-    $this->changeType($contact['id'], ['contact_type' => 'Individual', 'first_name' => 'Jane']);
+  public function testPassedNameTakesPreference(): void {
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd', 'legal_name' => 'Acme Limited']);
+    $this->mockLoggedInUser();
+    $this->changeContactType($contactID, ['contact_type' => 'Individual', 'first_name' => 'Jane']);
 
-    $contact = $this->callAPISuccessGetSingle('Contact', ['id' => $contact['id'], 'return' => ['first_name', 'last_name', 'organization_name', 'legal_name', 'display_name']]);
+    $contact = $this->getContact($contactID, ['first_name', 'last_name', 'organization_name', 'legal_name', 'display_name']);
     $this->assertEquals('Jane', $contact['first_name']);
-    $this->assertEquals('', $contact['last_name']);
-    $this->assertEquals('', $contact['organization_name']);
-    $this->assertEquals('', $contact['legal_name']);
+    $this->assertEmpty($contact['last_name']);
+    $this->assertEmpty($contact['organization_name']);
+    $this->assertEmpty($contact['legal_name']);
     $this->assertEquals('Jane', $contact['display_name']);
   }
 
   /**
    * Test that the APIv3 'null' marker does not count as a passed name.
    */
-  public function testNullMarkerIsNoValue() {
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
-    $this->changeType($contact['id'], ['contact_type' => 'Individual', 'first_name' => 'null']);
+  public function testNullMarkerIsNoValue(): void {
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Acme Ltd']);
+    $this->mockLoggedInUser();
+    $this->changeContactType($contactID, ['contact_type' => 'Individual', 'first_name' => 'null']);
 
-    $contact = $this->callAPISuccessGetSingle('Contact', ['id' => $contact['id'], 'return' => ['contact_type', 'first_name', 'last_name']]);
+    $contact = $this->getContact($contactID, ['contact_type', 'first_name', 'last_name']);
     $this->assertEquals('Individual', $contact['contact_type']);
-    $this->assertEquals('', $contact['first_name']);
+    $this->assertEmpty($contact['first_name']);
     $this->assertEquals('Acme Ltd', $contact['last_name']);
   }
 
   /**
    * Test that a contact without name parts keeps its display name.
    */
-  public function testContactWithoutNameKeepsDisplayName() {
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Individual', 'email' => 'noname@example.org']);
-    $this->changeType($contact['id'], ['contact_type' => 'Organization']);
+  public function testContactWithoutNameKeepsDisplayName(): void {
+    $contactID = $this->createContact(['contact_type' => 'Individual', 'email_primary.email' => 'noname@example.org']);
+    $this->mockLoggedInUser();
+    $this->changeContactType($contactID, ['contact_type' => 'Organization']);
 
-    $contact = $this->callAPISuccessGetSingle('Contact', ['id' => $contact['id'], 'return' => ['organization_name', 'display_name']]);
+    $contact = $this->getContact($contactID, ['organization_name', 'display_name']);
     $this->assertEquals('noname@example.org', $contact['organization_name']);
     $this->assertEquals('noname@example.org', $contact['display_name']);
   }
@@ -189,15 +192,16 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
   /**
    * Test that a subtype passed with the change is refused.
    */
-  public function testSubtypeInTheRequestIsRefused() {
-    $this->callAPISuccess('ContactType', 'create', ['name' => 'Contacteditor_Test', 'label' => 'Contacteditor test', 'parent_id' => 'Individual']);
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Org']);
+  public function testSubtypeInTheRequestIsRefused(): void {
+    ContactType::create(FALSE)
+      ->setValues(['name' => 'Contacteditor_Test', 'label' => 'Contacteditor test', 'parent_id:name' => 'Individual'])
+      ->execute();
+    $contactID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Org']);
     $this->mockLoggedInUser();
-    $this->callAPIFailure('Contact', 'create', [
-      'id' => $contact['id'],
-      'contact_type' => 'Individual',
-      'contact_sub_type' => 'Contacteditor_Test',
-    ], 'Contact type cannot be changed if subtype is not empty');
+
+    $this->expectException(CRM_Core_Exception::class);
+    $this->expectExceptionMessage('Contact type cannot be changed if subtype is not empty');
+    $this->changeContactType($contactID, ['contact_type' => 'Individual', 'contact_sub_type' => 'Contacteditor_Test']);
   }
 
   /**
@@ -205,18 +209,26 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
    *
    * @dataProvider customDataProvider
    */
-  public function testCustomDataOfTheOldTypeBlocksChange(string $groupName, string $sqlType, $value, bool $isMultiple) {
-    $group = $this->callAPISuccessGetSingle('CustomGroup', ['name' => $groupName, 'return' => ['table_name']]);
-    $column = $this->callAPISuccessGetValue('CustomField', ['custom_group_id' => $group['id'], 'return' => 'column_name']);
-    $contact = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Individual', 'first_name' => 'Has', 'last_name' => 'Data']);
+  public function testCustomDataOfTheOldTypeBlocksChange(string $groupName, string $sqlType, $value, bool $isMultiple): void {
+    $field = CustomField::get(FALSE)
+      ->addSelect('column_name', 'custom_group_id.table_name')
+      ->addWhere('custom_group_id.name', '=', $groupName)
+      ->execute()
+      ->single();
+    $contactID = $this->createContact(['contact_type' => 'Individual', 'first_name' => 'Has', 'last_name' => 'Data']);
     $rows = $isMultiple ? '(%1, %2), (%1, NULL)' : '(%1, %2)';
-    CRM_Core_DAO::executeQuery("INSERT INTO {$group['table_name']} (entity_id, $column) VALUES $rows", [1 => [$contact['id'], 'Integer'], 2 => [$value, $sqlType]]);
-
+    CRM_Core_DAO::executeQuery(
+      "INSERT INTO {$field['custom_group_id.table_name']} (entity_id, {$field['column_name']}) VALUES $rows",
+      [1 => [$contactID, 'Integer'], 2 => [$value, $sqlType]]
+    );
     $this->mockLoggedInUser();
-    $this->callAPIFailure('Contact', 'create', ['id' => $contact['id'], 'contact_type' => 'Organization'], 'The contact has custom data that is not valid for the new type.');
+
+    $this->expectException(CRM_Core_Exception::class);
+    $this->expectExceptionMessage('The contact has custom data that is not valid for the new type.');
+    $this->changeContactType($contactID, ['contact_type' => 'Organization']);
   }
 
-  public function customDataProvider(): array {
+  public static function customDataProvider(): array {
     return [
       'boolean no' => ['Contacteditor_Boolean', 'Integer', 0, FALSE],
       'multi-record' => ['Contacteditor_Multiple', 'String', 'filled', TRUE],
@@ -232,53 +244,85 @@ class ContactEditorTest extends TestCase implements HeadlessInterface, HookInter
       'Contacteditor_Multiple' => [TRUE, 'String', 'Text'],
     ];
     foreach ($groups as $name => [$isMultiple, $dataType, $htmlType]) {
-      $group = civicrm_api3('CustomGroup', 'create', ['name' => $name, 'title' => $name, 'extends' => 'Individual', 'is_multiple' => $isMultiple, 'style' => $isMultiple ? 'Tab' : 'Inline']);
-      civicrm_api3('CustomField', 'create', ['custom_group_id' => $group['id'], 'label' => 'Value', 'data_type' => $dataType, 'html_type' => $htmlType]);
+      $groupID = CustomGroup::create(FALSE)
+        ->setValues(['name' => $name, 'title' => $name, 'extends' => 'Individual', 'is_multiple' => $isMultiple, 'style' => $isMultiple ? 'Tab' : 'Inline'])
+        ->execute()
+        ->first()['id'];
+      CustomField::create(FALSE)
+        ->setValues(['custom_group_id' => $groupID, 'label' => 'Value', 'data_type' => $dataType, 'html_type' => $htmlType])
+        ->execute();
     }
   }
 
   /**
    * Test that a household with a primary contact cannot become an organization.
    */
-  public function testHouseholdWithPrimaryContactIsRefused() {
-    $head = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Individual', 'first_name' => 'Head', 'last_name' => 'Of House']);
-    $household = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Household', 'household_name' => 'House']);
-    CRM_Core_DAO::setFieldValue('CRM_Contact_DAO_Contact', $household['id'], 'primary_contact_id', $head['id']);
-
+  public function testHouseholdWithPrimaryContactIsRefused(): void {
+    $headID = $this->createContact(['contact_type' => 'Individual', 'first_name' => 'Head', 'last_name' => 'Of House']);
+    $householdID = $this->createContact(['contact_type' => 'Household', 'household_name' => 'House', 'primary_contact_id' => $headID]);
     $this->mockLoggedInUser();
-    $this->callAPIFailure('Contact', 'create', ['id' => $household['id'], 'contact_type' => 'Organization'], 'The contact has one or more relationships that are not valid for the new type');
+
+    $this->expectException(CRM_Core_Exception::class);
+    $this->expectExceptionMessage('The contact has one or more relationships that are not valid for the new type');
+    $this->changeContactType($householdID, ['contact_type' => 'Organization']);
   }
 
   /**
    * Test that relationship types beyond the first 25 are known.
    */
-  public function testRelationshipOfAnyGenericTypeAllowsChange() {
-    $individual = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Individual', 'first_name' => 'Many', 'last_name' => 'Types']);
-    $other = $this->callAPISuccess('Contact', 'create', ['contact_type' => 'Organization', 'organization_name' => 'Other']);
+  public function testRelationshipOfAnyGenericTypeAllowsChange(): void {
+    $individualID = $this->createContact(['contact_type' => 'Individual', 'first_name' => 'Many', 'last_name' => 'Types']);
+    $otherID = $this->createContact(['contact_type' => 'Organization', 'organization_name' => 'Other']);
+    $records = [];
     for ($i = 1; $i <= 30; $i++) {
-      $type = $this->callAPISuccess('RelationshipType', 'create', ['name_a_b' => "generic $i of", 'name_b_a' => "generic $i to", 'contact_type_a' => 'null', 'contact_type_b' => 'null']);
+      $records[] = ['name_a_b' => "generic $i of", 'name_b_a' => "generic $i to", 'contact_type_a' => NULL, 'contact_type_b' => NULL];
     }
-    $this->callAPISuccess('Relationship', 'create', ['contact_id_a' => $individual['id'], 'contact_id_b' => $other['id'], 'relationship_type_id' => $type['id']]);
-
-    $this->changeType($individual['id'], ['contact_type' => 'Organization']);
-    $this->assertEquals('Organization', $this->callAPISuccessGetValue('Contact', ['id' => $individual['id'], 'return' => 'contact_type']));
-  }
-
-  /**
-   * Change the contact type as a logged in user.
-   */
-  protected function changeType(int $contactID, array $params): void {
+    $relationshipTypeID = RelationshipType::save(FALSE)->setRecords($records)->execute()->last()['id'];
+    Relationship::create(FALSE)
+      ->setValues(['contact_id_a' => $individualID, 'contact_id_b' => $otherID, 'relationship_type_id' => $relationshipTypeID])
+      ->execute();
     $this->mockLoggedInUser();
-    $this->callAPISuccess('Contact', 'create', ['id' => $contactID] + $params);
+
+    $this->changeContactType($individualID, ['contact_type' => 'Organization']);
+    $this->assertEquals('Organization', $this->getContact($individualID, ['contact_type'])['contact_type']);
   }
 
   /**
-   * Mock a logged in user.
+   * Change the contact type.
+   *
+   * This stays on APIv3 Contact.create as that is the call the extension
+   * listens for (civi.api.prepare).
+   *
+   * @throws \CRM_Core_Exception
    */
-  protected function mockLoggedInUser() {
-    $contact = $this->callApiSuccess('Contact', 'create', ['email' => 'email@example.org', 'contact_type' => 'Individual']);
-    // Source contact for activity is the logged in user, emulate.
-    CRM_Core_Session::singleton()->set('userID', $contact['id']);
+  protected function changeContactType(int $contactID, array $params): void {
+    civicrm_api3('Contact', 'create', ['id' => $contactID] + $params);
+  }
+
+  /**
+   * Create a contact, returning the ID.
+   */
+  protected function createContact(array $values): int {
+    return Contact::create(FALSE)->setValues($values)->execute()->first()['id'];
+  }
+
+  /**
+   * Get a contact's values.
+   */
+  protected function getContact(int $contactID, array $select): array {
+    return Contact::get(FALSE)
+      ->setSelect($select)
+      ->addWhere('id', '=', $contactID)
+      ->execute()
+      ->single();
+  }
+
+  /**
+   * Mock a logged in user, the source contact for the activity.
+   */
+  protected function mockLoggedInUser(): void {
+    $contactID = $this->createContact(['contact_type' => 'Individual', 'email_primary.email' => 'email@example.org']);
+    CRM_Core_Session::singleton()->set('userID', $contactID);
   }
 
 }
